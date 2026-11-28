@@ -1,51 +1,23 @@
+from datetime import datetime
 import streamlit as st
-from db.repository import (
-    load_claims_df,
-    load_line_items_df,
-    load_justification,
-    get_consistent_explanation,
-    load_supplier_responses,
-    post_audit_thread_entry,
-)
-from agents.assistant import generate_supplier_assistant_reply
+from db.repository import load_claims_df
+from ui.supplier_dispute import render_supplier_dispute_screen
+
+
+def _is_current_month(iso_ts: str | None) -> bool:
+    if not iso_ts:
+        return False
+    try:
+        dt = datetime.fromisoformat(str(iso_ts))
+        now = datetime.now()
+        return dt.year == now.year and dt.month == now.month
+    except ValueError:
+        return str(iso_ts)[:7] == datetime.now().strftime("%Y-%m")
 
 
 def render_supplier_portal() -> None:
     supplier_id = st.session_state.user_id
     supplier_name = st.session_state.user_name
-
-    st.header(f"Discrepancy & Settlement Portal — {supplier_name} (`{supplier_id}`)")
-    st.write(
-        "Review discrepant invoices, ask our AI Dispute Assistant about any line-item or contract rule, "
-        "and collaborate with our AR team via the claim audit thread."
-    )
-
-    df_all_claims = load_claims_df()
-    discrepant_statuses = [
-        "DISCREPANCY_REVIEW",
-        "APPROVED_WITH_ADJUSTMENT",
-        "DISPUTED_BY_SUPPLIER",
-        "REJECTED",
-    ]
-
-    discrepant_claims = df_all_claims[
-        (df_all_claims["supplier_id"] == supplier_id)
-        & (
-            (df_all_claims["total_claimed_amount"] > df_all_claims["total_approved_amount"])
-            | (df_all_claims["status"].isin(discrepant_statuses))
-        )
-    ].copy()
-
-    if discrepant_claims.empty:
-        st.success(
-            f"No discrepant invoices found for **{supplier_name}** (`{supplier_id}`). "
-            "All your processed invoices are currently in good standing."
-        )
-        return
-
-    discrepant_claims["discrepancy_amount"] = (
-        discrepant_claims["total_claimed_amount"] - discrepant_claims["total_approved_amount"]
-    )
 
     status_map = {
         "AUTO_APPROVED": "✅ Approved for Full Payment",
@@ -54,204 +26,176 @@ def render_supplier_portal() -> None:
         "DISPUTED_BY_SUPPLIER": "📩 Counter-Proof Under Review",
         "REJECTED": "❌ Rejected",
     }
-    discrepant_claims["friendly_status"] = discrepant_claims["status"].map(
-        lambda s: status_map.get(s, s)
-    )
 
-    st.subheader(f"Invoices with Discrepancies ({len(discrepant_claims)} found)")
-    overview_cols = [
-        "invoice_number",
-        "po_number",
-        "total_claimed_amount",
-        "total_approved_amount",
-        "discrepancy_amount",
-        "friendly_status",
-        "created_at",
-    ]
-    overview_df = discrepant_claims[overview_cols].copy()
-    overview_df.columns = [
-        "Invoice Number",
-        "PO Reference",
-        "Billed Amount ($)",
-        "Approved Amount ($)",
-        "Discrepancy ($)",
-        "Status",
-        "Submitted Date",
-    ]
-    st.dataframe(overview_df, use_container_width=True, hide_index=True)
+    selected_claim_id = st.session_state.get("sup_selected_claim_id")
+    if selected_claim_id:
+        render_supplier_dispute_screen(
+            claim_id=selected_claim_id,
+            supplier_id=supplier_id,
+            supplier_name=supplier_name,
+            status_map=status_map,
+        )
+        return
 
-    invoice_options = [
-        f"{row['invoice_number']} | PO: {row['po_number']} | Discrepancy: ${row['discrepancy_amount']:,.2f} ({row['friendly_status']})"
-        for _, row in discrepant_claims.iterrows()
-    ]
-    selected_inv_label = st.selectbox(
-        "Select an Invoice Number for Full Details, AI Assistance & Audit Thread:",
-        invoice_options,
-    )
-    selected_invoice_num = selected_inv_label.split(" | ")[0]
-
-    sup_claim = discrepant_claims[
-        discrepant_claims["invoice_number"] == selected_invoice_num
-    ].iloc[0]
-    sup_claim_id = sup_claim["claim_id"]
-    sup_lines = load_line_items_df(sup_claim_id)
-    sup_just = load_justification(sup_claim_id)
-    consistent_explanation = get_consistent_explanation(sup_claim, sup_just)
-    thread_df = load_supplier_responses(sup_claim_id)
-
-    st.divider()
-    st.subheader(
-        f"Discrepancy Details — Invoice `{sup_claim['invoice_number']}` (PO `{sup_claim['po_number']}`)"
-    )
-
-    s1, s2, s3, s4 = st.columns(4)
-    s1.metric("Current Status", sup_claim["friendly_status"])
-    s2.metric("Billed Amount", f"${sup_claim['total_claimed_amount']:,.2f}")
-    s3.metric("Approved Settlement", f"${sup_claim['total_approved_amount']:,.2f}")
-    s4.metric("Discrepancy / Deduction", f"${sup_claim['discrepancy_amount']:,.2f}")
-
-    st.subheader("Plain-Language Discrepancy Explanation")
-    st.info(
-        consistent_explanation
-        or "Adjustment details are currently being reviewed by our Accounts Receivable team."
-    )
-
-    st.subheader("Line-Item Settlement Breakdown")
-    sup_line_cols = [
-        "sku",
-        "claimed_qty",
-        "erp_grn_qty",
-        "claimed_unit_price",
-        "erp_unit_price",
-        "variance_amount",
-    ]
-    supplier_table = sup_lines[sup_line_cols].copy()
-    supplier_table.columns = [
-        "Item SKU",
-        "Billed Qty",
-        "Accepted Warehouse Qty",
-        "Billed Unit Price ($)",
-        "Contracted Price ($)",
-        "Adjustment ($)",
-    ]
-    st.dataframe(supplier_table, use_container_width=True, hide_index=True)
-
-    st.divider()
-    col_ai, col_thread = st.columns([1.05, 1.15])
-
-    with col_ai:
-        st.subheader("🤖 AI Dispute Assistant (Instant Q&A)")
+    hdr_col, scope_col = st.columns([3, 1.2])
+    with hdr_col:
+        st.header(f"Supplier Dashboard — {supplier_name} (`{supplier_id}`)")
         st.caption(
-            f"Ask questions about Invoice `{sup_claim['invoice_number']}`, SKU variances, or contract terms."
+            "Track monthly invoice processing, approvals, and open disputes, or click any dispute to investigate."
+        )
+    with scope_col:
+        st.write("")
+        kpi_scope = st.radio(
+            "KPI Period:",
+            ["This Month", "All Time"],
+            horizontal=True,
+            key="sup_kpi_scope",
         )
 
-        if sup_claim_id not in st.session_state.supplier_ai_chats:
-            st.session_state.supplier_ai_chats[sup_claim_id] = [
-                {
-                    "role": "assistant",
-                    "content": (
-                        f"Hi **{supplier_name}**! I have the full 3-way match breakdown and contract terms for "
-                        f"**Invoice `{sup_claim['invoice_number']}`** loaded. Ask me why an item was adjusted "
-                        "or what supporting proof is needed to contest the deduction."
-                    ),
-                }
+    df_all_claims = load_claims_df()
+    supplier_claims = df_all_claims[df_all_claims["supplier_id"] == supplier_id].copy()
+
+    if supplier_claims.empty:
+        st.info(f"No invoices found for **{supplier_name}** (`{supplier_id}`).")
+        return
+
+    if kpi_scope == "This Month":
+        metrics_df = supplier_claims[
+            supplier_claims["created_at"].apply(_is_current_month)
+        ].copy()
+        period_label = datetime.now().strftime("%B %Y")
+    else:
+        metrics_df = supplier_claims.copy()
+        period_label = "All Time"
+
+    approved_statuses = {"AUTO_APPROVED", "APPROVED_WITH_ADJUSTMENT"}
+    dispute_statuses = {"DISCREPANCY_REVIEW", "DISPUTED_BY_SUPPLIER"}
+
+    processed_count = len(metrics_df)
+    approved_count = int(metrics_df["status"].isin(approved_statuses).sum())
+    in_dispute_count = int(metrics_df["status"].isin(dispute_statuses).sum())
+    rejected_count = int((metrics_df["status"] == "REJECTED").sum())
+    discrepancy_sum = float(
+        (metrics_df["total_claimed_amount"] - metrics_df["total_approved_amount"])
+        .clip(lower=0.0)
+        .sum()
+    )
+
+    st.caption(f"Showing summary metrics for: **{period_label}**")
+    k1, k2, k3, k4, k5 = st.columns(5)
+    k1.metric("Invoices Processed", processed_count)
+    k2.metric("Approved", approved_count)
+    k3.metric("In Dispute", in_dispute_count)
+    k4.metric("Rejected", rejected_count)
+    k5.metric("Discrepancy Value", f"${discrepancy_sum:,.2f}")
+
+    st.divider()
+
+    discrepant_statuses = [
+        "DISCREPANCY_REVIEW",
+        "APPROVED_WITH_ADJUSTMENT",
+        "DISPUTED_BY_SUPPLIER",
+        "REJECTED",
+    ]
+    discrepant_claims = supplier_claims[
+        (supplier_claims["total_claimed_amount"] > supplier_claims["total_approved_amount"])
+        | (supplier_claims["status"].isin(dispute_statuses))
+        | (supplier_claims["status"] == "REJECTED")
+    ].copy()
+
+    st.subheader(f"Discrepant & Actionable Invoices ({len(discrepant_claims)})")
+    if discrepant_claims.empty:
+        st.success(
+            f"No discrepant invoices found for **{supplier_name}** (`{supplier_id}`). "
+            "All your processed invoices are currently in good standing."
+        )
+    else:
+        discrepant_claims["discrepancy_amount"] = (
+            discrepant_claims["total_claimed_amount"]
+            - discrepant_claims["total_approved_amount"]
+        )
+        discrepant_claims["friendly_status"] = discrepant_claims["status"].map(
+            lambda s: status_map.get(s, s)
+        )
+
+        h_cols = st.columns([1.4, 1.2, 1.1, 1.1, 1.1, 1.8, 1.4])
+        headers = [
+            "Invoice #",
+            "PO Ref",
+            "Billed",
+            "Approved",
+            "Discrepancy",
+            "Status",
+            "Dispute Action",
+        ]
+        for col_box, title in zip(h_cols, headers):
+            col_box.markdown(f"**{title}**")
+
+        st.markdown("---")
+
+        for _, row in discrepant_claims.iterrows():
+            cid = row["claim_id"]
+            r_cols = st.columns([1.4, 1.2, 1.1, 1.1, 1.1, 1.8, 1.4])
+            r_cols[0].write(f"**{row['invoice_number']}**")
+            r_cols[1].write(row["po_number"])
+            r_cols[2].write(f"${float(row['total_claimed_amount']):,.2f}")
+            r_cols[3].write(f"${float(row['total_approved_amount']):,.2f}")
+            r_cols[4].write(f"${float(row['discrepancy_amount']):,.2f}")
+            r_cols[5].write(row["friendly_status"])
+
+            if r_cols[6].button(
+                "🔍 Open Dispute →",
+                key=f"sup_open_dispute_{cid}",
+                type="primary",
+                use_container_width=True,
+            ):
+                st.session_state.sup_selected_claim_id = cid
+                st.rerun()
+
+    st.divider()
+    ledger_hdr, ledger_filter_col = st.columns([2.2, 2.3])
+    with ledger_hdr:
+        st.subheader("All Submitted Invoices")
+    with ledger_filter_col:
+        status_filter = st.radio(
+            "Filter by Status:",
+            ["All", "Disputed", "Approved", "Rejected"],
+            horizontal=True,
+            key="sup_ledger_status_filter",
+        )
+
+    filtered_claims = supplier_claims.copy()
+    if status_filter == "Disputed":
+        filtered_claims = filtered_claims[
+            filtered_claims["status"].isin(dispute_statuses)
+        ]
+    elif status_filter == "Approved":
+        filtered_claims = filtered_claims[
+            filtered_claims["status"].isin(approved_statuses)
+        ]
+    elif status_filter == "Rejected":
+        filtered_claims = filtered_claims[filtered_claims["status"] == "REJECTED"]
+
+    if filtered_claims.empty:
+        st.info(f"No submitted invoices match the **{status_filter}** filter.")
+    else:
+        ledger_df = filtered_claims[
+            [
+                "invoice_number",
+                "po_number",
+                "total_claimed_amount",
+                "total_approved_amount",
+                "status",
+                "created_at",
             ]
-
-        q_col1, q_col2 = st.columns(2)
-        quick_prompt = None
-        if q_col1.button(
-            "Why was this adjusted?",
-            key=f"qp_why_{sup_claim_id}",
-            use_container_width=True,
-        ):
-            quick_prompt = "Why was this invoice adjusted? Break down the exact line-item differences."
-        if q_col2.button(
-            "What proof do I need?",
-            key=f"qp_proof_{sup_claim_id}",
-            use_container_width=True,
-        ):
-            quick_prompt = "What supporting documents do I need to upload to contest this deduction?"
-
-        chat_box = st.container(height=310, border=True)
-        with chat_box:
-            for msg in st.session_state.supplier_ai_chats[sup_claim_id]:
-                with st.chat_message(msg["role"]):
-                    st.markdown(msg["content"])
-
-        user_q = st.chat_input(
-            f"Ask about Invoice {sup_claim['invoice_number']}...",
-            key=f"chat_input_{sup_claim_id}",
-        )
-        active_prompt = quick_prompt or user_q
-
-        if active_prompt:
-            st.session_state.supplier_ai_chats[sup_claim_id].append(
-                {"role": "user", "content": active_prompt}
-            )
-            ai_reply = generate_supplier_assistant_reply(
-                active_prompt, sup_claim, sup_lines, sup_just
-            )
-            st.session_state.supplier_ai_chats[sup_claim_id].append(
-                {"role": "assistant", "content": ai_reply}
-            )
-            st.rerun()
-
-    with col_thread:
-        st.subheader("📩 Claim Audit Thread & Supporting Proof")
-        st.caption(
-            "Two-way evidentiary log with the Accounts Receivable team (permanently tied to this claim)."
-        )
-
-        audit_box = st.container(height=230, border=True)
-        with audit_box:
-            if thread_df.empty:
-                st.info(
-                    "No messages or counter-proof submitted on this claim yet. Use the form below to submit proof or reply to AR."
-                )
-            else:
-                for _, entry in thread_df.iterrows():
-                    role_label = entry.get("sender_role") or "Supplier"
-                    sender_label = entry.get("sender_name") or supplier_name
-                    ts_label = str(entry["submitted_at"])[:16].replace("T", " ")
-                    is_agent = role_label == "Claim Processing Agent"
-                    badge = "🛡️ AR Specialist" if is_agent else "🏢 Supplier"
-
-                    with st.chat_message("assistant" if is_agent else "user"):
-                        st.markdown(
-                            f"**{badge} ({sender_label})** · `{ts_label}`\n\n"
-                            f"{entry['supplier_comment']}"
-                        )
-                        if entry.get("proof_filename"):
-                            st.caption(f"📎 Attached Document: `{entry['proof_filename']}`")
-
-        with st.form(key=f"supplier_dispute_form_{sup_claim_id}"):
-            comment = st.text_area(
-                "Post a message or rebuttal to AR Team:",
-                height=90,
-                placeholder="Example: Attached is the signed POD showing all units left our dock undamaged...",
-            )
-            proof_file = st.file_uploader(
-                "Attach Supporting Document (Signed POD, Bill of Lading, Rate Addendum)",
-                type=["pdf", "png", "jpg", "jpeg"],
-            )
-            submit_dispute = st.form_submit_button(
-                "Post to Claim Audit Thread", type="primary", use_container_width=True
-            )
-
-            if submit_dispute:
-                if not comment.strip():
-                    st.error("Please enter a message before posting.")
-                else:
-                    post_audit_thread_entry(
-                        claim_id=sup_claim_id,
-                        supplier_id=supplier_id,
-                        sender_role="Supplier",
-                        sender_name=supplier_name,
-                        comment=comment,
-                        proof_filename=proof_file.name if proof_file else None,
-                        mark_disputed=True,
-                    )
-                    st.success(
-                        "Message and proof posted to the Claim Audit Thread and flagged for AR Specialist review."
-                    )
-                    st.rerun()
+        ].copy()
+        ledger_df["status"] = ledger_df["status"].map(lambda s: status_map.get(s, s))
+        ledger_df.columns = [
+            "Invoice Number",
+            "PO Reference",
+            "Billed Amount ($)",
+            "Approved Amount ($)",
+            "Status",
+            "Submitted Date",
+        ]
+        st.dataframe(ledger_df, use_container_width=True, hide_index=True)
